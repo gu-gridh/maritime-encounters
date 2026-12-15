@@ -78,10 +78,16 @@ class SiteMapSerializer(GeoFeatureModelSerializer):
     frontend needs to filter and colour markers without querying resources."""
     site_types = serializers_module.SlugRelatedField(
         source='site_type', many=True, read_only=True, slug_field='text')
+    # [start, end] year spans of the site's resources, looked up per page by
+    # SiteMapViewSet so the map can filter by time on the client.
+    dates = serializers_module.SerializerMethodField()
+
+    def get_dates(self, obj):
+        return [list(span) for span in self.context.get('site_dates', {}).get(obj.id, [])]
 
     class Meta:
         model = Site
-        fields = ['id', 'name', 'site_types']
+        fields = ['id', 'name', 'site_types', 'dates']
         geo_field = 'coordinates'
 
 

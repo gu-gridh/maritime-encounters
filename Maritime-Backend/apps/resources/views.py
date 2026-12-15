@@ -180,6 +180,46 @@ def map_sites():
     return models.Site.objects.filter(has_type, coordinates__isnull=False)
 
 
+# Resource tables whose rows date a site, for the map's time slider. A row is
+# dated by its own start/end dates where it has them, else by its period's.
+DATED_RESOURCE_MODELS = [
+    models.Radiocarbon, models.IndividualObjects, models.LandingPoints,
+    models.Boat, models.MetalAnalysis, models.aDNA, models.IsotopesBio,
+    models.LNHouses, models.Metalwork,
+]
+
+
+def _year_span(start, end):
+    """(start, end) as ints, or None unless both are set. Some tables keep the
+    years as text, so anything that does not parse as a year is skipped."""
+    try:
+        start, end = int(str(start).strip()), int(str(end).strip())
+    except (TypeError, ValueError):
+        return None
+    return (min(start, end), max(start, end))
+
+
+def site_date_ranges(site_ids):
+    """Site id -> sorted distinct [start, end] year spans of its resources."""
+    spans = {}
+    for model in DATED_RESOURCE_MODELS:
+        names = {f.name for f in model._meta.get_fields()}
+        own = 'start_date' in names and 'end_date' in names
+        period = 'period' in names
+        columns = (['start_date', 'end_date'] if own else []) + \
+                  (['period__start_date', 'period__end_date'] if period else [])
+        if not columns:
+            continue
+        rows = model.objects.filter(site_id__in=site_ids).values_list('site_id', *columns).distinct()
+        for site_id, *values in rows:
+            span = _year_span(values[0], values[1]) if own else None
+            if span is None and period:
+                span = _year_span(values[-2], values[-1])
+            if span:
+                spans.setdefault(site_id, set()).add(span)
+    return {site_id: sorted(s) for site_id, s in spans.items()}
+
+
 class SiteMapPagination(GeoJsonPagePagination):
     # Features are only id, name, point and type names, so the map can pull
     # every site in a handful of requests.
@@ -194,6 +234,9 @@ class SiteMapViewSet(GeoViewSet):
     never has to search the resource tables. `site_type` (comma-separated
     SiteType texts) narrows it server side; `site_type_mode=all` requires every
     listed type instead of any of them.
+
+    Each feature also carries `dates`, the [start, end] year spans of the
+    site's resources (see site_date_ranges), for the map's time slider.
     """
     serializer_class = serializers.SiteMapSerializer
     pagination_class = SiteMapPagination
@@ -202,6 +245,20 @@ class SiteMapViewSet(GeoViewSet):
     bbox_filter_field = 'coordinates'
     bbox_filter_include_overlapping = True
     filterset_fields = []
+    _site_dates = None
+
+    def paginate_queryset(self, queryset):
+        # Look the dates up for the whole page at once, not site by site.
+        page = super().paginate_queryset(queryset)
+        sites = page if page is not None else list(queryset)
+        self._site_dates = site_date_ranges([site.id for site in sites])
+        return page
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        if self._site_dates is not None:
+            context['site_dates'] = self._site_dates
+        return context
 
     def get_queryset(self):
         site_types = models.Site.site_type.through.objects.filter(site_id=OuterRef('pk'))
