@@ -12,6 +12,7 @@ from django.db.models import Q, Count, Exists, OuterRef, ForeignKey, Prefetch
 from django_filters.rest_framework import FilterSet, NumberFilter
 from maritime.abstract.views import DynamicDepthViewSet, GeoViewSet, GeoJsonPagePagination
 from .site_data_types import DATA_TYPE_NAMES
+from . import downloads
 from maritime.abstract.models import get_fields, DEFAULT_FIELDS, DEFAULT_EXCLUDE
 
 from rest_framework.response import Response
@@ -636,98 +637,41 @@ class DownloadViewSet(viewsets.ViewSet):
     permission_classes = [IsAuthenticated]
     content_negotiation_class = IgnoreClientContentNegotiation
     
-    def list(self, request):
-        resource_type = request.GET.get('type')
-        output_format = request.GET.get('download_format', 'json')
+    def _querysets(self, request):
+        """The records to download, from the request's type, in_bbox, min_year and max_year."""
         min_year = request.GET.get('min_year')
         max_year = request.GET.get('max_year')
-        bbox = request.GET.get('in_bbox')
+        return downloads.filtered_querysets(
+            resource_type=request.GET.get('type'),
+            bbox=request.GET.get('in_bbox'),
+            min_year=int(min_year) if min_year else None,
+            max_year=int(max_year) if max_year else None,
+        )
 
-        min_year = int(min_year) if min_year else None
-        max_year = int(max_year) if max_year else None
+    def list(self, request):
+        output_format = request.GET.get('download_format', 'json')
+        if output_format not in ('json', 'csv'):
+            return Response({'error': 'Invalid format'}, status=400)
 
-        resource_mapping = {
-            'boats': models.Boat,
-            'radiocarbon_dates': models.Radiocarbon,
-            'individual_samples': models.IndividualObjects,
-            'dna_samples': models.aDNA,
-            'metal_analysis': models.MetalAnalysis,
-            'landing_points': models.LandingPoints,
-            'new_samples': models.NewSamples,
-            'lnhouses': models.LNHouses,
-            'metalwork': models.Metalwork,
-        }
-
-        selected_models = [resource_mapping[resource_type]] if resource_type in resource_mapping else resource_mapping.values()
-        queryset_list = {}
-
-        is_full_range = (min_year == -2450 and max_year == 50)
-
-        for model in selected_models:
-            queryset = model.objects.all()
-
-            # Apply filters
-            if bbox:
-                min_x, min_y, max_x, max_y = map(float, bbox.split(','))
-                bbox_polygon = Polygon.from_bbox((min_x, min_y, max_x, max_y))
-                queryset = queryset.filter(site__coordinates__within=bbox_polygon)  # Correct lookup for GeoDjango
-
-            model_fields = [field.name for field in model._meta.get_fields()]
-            if not is_full_range:
-                if 'start_date' in model_fields or 'end_date' in model_fields:
-                    date_filter = Q()
-                    if min_year:
-                        date_filter &= Q(start_date__gte=min_year)
-                    if max_year:
-                        date_filter &= Q(end_date__lte=max_year)
-
-                    queryset = queryset.filter(date_filter)
-
-                elif 'period' in model_fields:
-                    date_filter_period = Q()
-                    if min_year:
-                        date_filter_period &= Q(period__start_date__gte=min_year)
-                    if max_year:
-                        date_filter_period &= Q(period__end_date__lte=max_year)
-
-                    # Only include rows where both period dates are not null
-                    queryset = queryset.filter(
-                        date_filter_period &
-                        Q(period__start_date__isnull=False) &
-                        Q(period__end_date__isnull=False)
-                    )
-
-            # Otherwise, in full range case: skip filtering
-            # (queryset is already all(), possibly filtered by bbox)
-
-            if queryset.exists():
-                queryset_list[model.__name__] = list(queryset.values())
-
-        # Return JSON if requested
+        data = downloads.export_rows(self._querysets(request))
         if output_format == 'json':
-            return JsonResponse(queryset_list, safe=False)
+            return JsonResponse(data, safe=False)
+        return self._export_csv_zip(data)
 
-        # Return separate CSV files per model
-        if output_format == 'csv':
-            return self._export_csv_zip(queryset_list)
-
-        return Response({'error': 'Invalid format'}, status=400)
-    
     def _export_csv_zip(self, data):
-        """Internal helper to generate ZIP of CSVs."""
+        """ZIP with one CSV per resource type."""
         if not data:
             return Response({}, status=400)
         zip_buffer = io.BytesIO()
-        with zipfile.ZipFile(zip_buffer, 'w') as zip_file:
+        with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
             for model_name, rows in data.items():
-                if not rows:
-                    continue
                 csv_buffer = io.StringIO()
-                csv_writer = csv.DictWriter(csv_buffer, fieldnames=rows[0].keys())
+                csv_writer = csv.DictWriter(csv_buffer, fieldnames=downloads.columns(rows), restval='')
                 csv_writer.writeheader()
                 for row in rows:
-                    csv_writer.writerow({key: str(value) if value is not None else "" for key, value in row.items()})
-                zip_file.writestr(f"{model_name}.csv", csv_buffer.getvalue())
+                    csv_writer.writerow({key: '' if value is None else str(value) for key, value in row.items()})
+                # The BOM makes Excel read the file as UTF-8 (å, ä, ö, æ, ø, ...).
+                zip_file.writestr(f"{model_name}.csv", '\ufeff' + csv_buffer.getvalue())
         zip_buffer.seek(0)
         response = HttpResponse(zip_buffer.read(), content_type="application/zip")
         response['Content-Disposition'] = 'attachment; filename="exported_data.zip"'
@@ -735,59 +679,9 @@ class DownloadViewSet(viewsets.ViewSet):
 
     @action(detail=False, methods=['get'])
     def export_csv(self, request, *args, **kwargs):
-        """Action endpoint to export CSV (same filtering as list). Accepts ?token=TOKEN."""
-        # Reuse logic by replicating core of list (could be further refactored)
-        resource_type = request.GET.get('type')
-        min_year = request.GET.get('min_year')
-        max_year = request.GET.get('max_year')
-        bbox = request.GET.get('in_bbox')
-        min_year = int(min_year) if min_year else None
-        max_year = int(max_year) if max_year else None
-        resource_mapping = {
-            'boats': models.Boat,
-            'radiocarbon_dates': models.Radiocarbon,
-            'individual_samples': models.IndividualObjects,
-            'dna_samples': models.aDNA,
-            'metal_analysis': models.MetalAnalysis,
-            'landing_points': models.LandingPoints,
-            'new_samples': models.NewSamples,
-            'lnhouses': models.LNHouses,
-            'metalwork': models.Metalwork,
-        }
-        selected_models = [resource_mapping[resource_type]] if resource_type in resource_mapping else resource_mapping.values()
-        queryset_list = {}
-        is_full_range = (min_year == -2450 and max_year == 50)
-        for model in selected_models:
-            queryset = model.objects.all()
-            if bbox:
-                try:
-                    min_x, min_y, max_x, max_y = map(float, bbox.split(','))
-                    bbox_polygon = Polygon.from_bbox((min_x, min_y, max_x, max_y))
-                    queryset = queryset.filter(site__coordinates__within=bbox_polygon)
-                except Exception:
-                    pass
-            model_fields = [field.name for field in model._meta.get_fields()]
-            if not is_full_range:
-                if 'start_date' in model_fields or 'end_date' in model_fields:
-                    date_filter = Q()
-                    if min_year:
-                        date_filter &= Q(start_date__gte=min_year)
-                    if max_year:
-                        date_filter &= Q(end_date__lte=max_year)
-                    queryset = queryset.filter(date_filter)
-                elif 'period' in model_fields:
-                    date_filter_period = Q()
-                    if min_year:
-                        date_filter_period &= Q(period__start_date__gte=min_year)
-                    if max_year:
-                        date_filter_period &= Q(period__end_date__lte=max_year)
-                    queryset = queryset.filter(
-                        date_filter_period & Q(period__start_date__isnull=False) & Q(period__end_date__isnull=False)
-                    )
-            if queryset.exists():
-                queryset_list[model.__name__] = list(queryset.values())
-        return self._export_csv_zip(queryset_list)
-    
+        """CSV export with the same filtering as list. Accepts ?token=TOKEN."""
+        return self._export_csv_zip(downloads.export_rows(self._querysets(request)))
+
 
 # Add new viewset when you select multiple resources, it returns common sites that have the same resources
 # We can filter them also based on period  
