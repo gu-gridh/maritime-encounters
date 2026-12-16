@@ -3,10 +3,13 @@ Delete duplicate Individual Finds (IndividualObjects, "Findspot" on the map).
 
 Records with the same site and accession number are copies of one find when
 they never disagree: every field is either the same or empty in some of them -
-as when the finds were imported a second time with end dates added. Of each such
-group the most complete record is kept (the lowest id if several are equally
-complete) and the others are deleted. Groups whose records disagree on a value
-(another form, count, period, ...) are only listed, for checking by hand.
+as when the finds were imported a second time with end dates added. One
+accession number can cover several objects (a cauldron's ring handle and its
+sheet metal), so within it records are paired up with the ones they agree with.
+Of each set of copies the most complete record is kept (the lowest id if several
+are equally complete) and the others are deleted. A record that would fit with
+more than one object is only listed, for checking by hand. Numbers written as
+decimals ('1000.0') count as the same as whole numbers ('1000').
 Finds without an accession number are only treated as copies when every field
 is the same.
 
@@ -27,6 +30,7 @@ Usage:
 import os
 import sys
 import argparse
+import re
 from collections import defaultdict
 
 import django
@@ -56,7 +60,11 @@ def field_value(obj, field):
             return None
         return related.pk if field.name == 'site' else str(related).strip()
     value = getattr(obj, field.attname)
-    return value.strip() if isinstance(value, str) else value
+    if isinstance(value, str):
+        value = value.strip()
+        if re.fullmatch(r'-?\d+\.0+', value):  # '1000.0' is '1000'
+            value = value.split('.')[0]
+    return value
 
 
 def record_key(obj, fields, m2m_fields):
@@ -92,11 +100,18 @@ def _disagreeing(objs, fields):
             if len({repr(v) for v in (field_value(o, f) for o in objs) if not _is_empty(v)}) > 1]
 
 
-def find_duplicates():
-    """([(kept record, [copies])], [conflicting groups]).
+def _agrees(obj, others, fields):
+    """Whether obj holds no value that differs from one of the others'."""
+    return not _disagreeing([obj] + others, fields)
 
-    Copies: same site and accession number, never disagreeing. Conflicting
-    groups share site and accession number but disagree on some value."""
+
+def find_duplicates():
+    """([(kept record, [copies])], [groups to check by hand]).
+
+    Within each site and accession number, records are sorted into objects:
+    each record joins the object whose records it agrees with. A record that
+    agrees with more than one object is ambiguous, and its group is left for
+    checking by hand."""
     fields, m2m_fields = _fields()
     every = fields + m2m_fields
     groups = defaultdict(list)
@@ -106,16 +121,29 @@ def find_duplicates():
         key = (obj.site_id, accession) if accession else ('exact', record_key(obj, fields, m2m_fields))
         groups[key].append(obj)
 
-    duplicates, conflicts = [], []
+    duplicates, unclear = [], []
     for objs in groups.values():
         if len(objs) < 2:
             continue
-        if _disagreeing(objs, every):
-            conflicts.append(objs)
+        objects = []  # lists of records that are copies of one object
+        ambiguous = False
+        for obj in objs:
+            fits = [o for o in objects if _agrees(obj, o, every)]
+            if len(fits) > 1:
+                ambiguous = True
+                break
+            if fits:
+                fits[0].append(obj)
+            else:
+                objects.append([obj])
+        if ambiguous:
+            unclear.append(objs)
             continue
-        kept = max(objs, key=lambda o: (_filled(o, every), -o.pk))
-        duplicates.append((kept, [o for o in objs if o is not kept]))
-    return duplicates, conflicts
+        for copies in objects:
+            if len(copies) > 1:
+                kept = max(copies, key=lambda o: (_filled(o, every), -o.pk))
+                duplicates.append((kept, [o for o in copies if o is not kept]))
+    return duplicates, unclear
 
 
 def explain(limit):
@@ -181,7 +209,7 @@ if __name__ == '__main__':
     print(f'Groups with duplicates      : {len(duplicates)}')
     print(f'Copies to delete            : {len(copies)}')
     print(f'Left after deleting         : {total - len(copies)}')
-    print(f'Groups to check by hand     : {len(conflicts)}  (same site and accession number, different values; not touched)')
+    print(f'Groups to check by hand     : {len(conflicts)}  (a record fits more than one object; not touched)')
 
     # When the copies were made: one or two dates point to a repeated import.
     by_day = defaultdict(int)
