@@ -280,17 +280,19 @@ class SiteMapViewSet(GeoViewSet):
 
 
 class SiteTypeCountsView(APIView):
-    """Site types that are on at least one site the map shows, with how many
-    of those sites carry each. `is_data_type` marks the "which resources does it have" tags
+    """Every site type with how many sites the map shows carry it (0 for
+    types no site has yet). `is_data_type` marks the "which resources does it have" tags
     (see site_data_types.py) apart from archaeological site types."""
     authentication_classes = [SessionAuthentication, TokenAuthentication]
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        # Every site type, also those no site has yet (count 0), so the map
+        # can offer them all. A site that has a type is on the map exactly when
+        # it is located (see map_sites), so only located sites are counted.
         types = (
             models.SiteType.objects
-            .filter(site__in=map_sites())
-            .annotate(count=Count('site', distinct=True))
+            .annotate(count=Count('site', filter=Q(site__coordinates__isnull=False), distinct=True))
             .order_by('-count', 'text')
             .values('id', 'text', 'count')
         )
