@@ -4,7 +4,9 @@ Delete duplicate Individual Finds (IndividualObjects, "Findspot" on the map).
 Two records are duplicates when every field is the same - site, accession number,
 museum, object type, form, variant, dates, references, ... and their materials
 and periods. Only the id and the created/updated times may differ, as when the
-same file was imported twice. Of each group the oldest record (lowest id) is
+same file was imported twice. Linked values (accession number, form, material,
+...) are compared by their text, not their id: an import that ran twice may
+have created a second lookup row with the same text. Of each group the oldest record (lowest id) is
 kept and the others are deleted. Nothing else points to IndividualObjects, so
 deleting a copy loses no links.
 
@@ -14,6 +16,7 @@ Usage:
     python dedupe_individual_objects.py
     python dedupe_individual_objects.py --verbose
     python dedupe_individual_objects.py --delete
+    python dedupe_individual_objects.py --explain   # what differs between near-duplicates
 '''
 
 import os
@@ -37,26 +40,82 @@ from apps.resources.models import IndividualObjects
 IGNORED = {'id', 'created_at', 'updated_at'}
 
 
+def field_value(obj, field):
+    """A field's value for comparing: a link by its text, other fields as stored.
+    Text is stripped, so trailing spaces do not make two records differ."""
+    if field.many_to_many:
+        return tuple(sorted(str(o).strip() for o in getattr(obj, field.name).all()))
+    if field.many_to_one or field.one_to_one:
+        related = getattr(obj, field.name)
+        if related is None:
+            return None
+        return related.pk if field.name == 'site' else str(related).strip()
+    value = getattr(obj, field.attname)
+    return value.strip() if isinstance(value, str) else value
+
+
 def record_key(obj, fields, m2m_fields):
     """Everything that makes a record what it is, in a comparable form."""
-    values = tuple(getattr(obj, f.attname) for f in fields)
-    links = tuple(tuple(sorted(o.pk for o in getattr(obj, f.name).all())) for f in m2m_fields)
-    return values + links
+    return tuple(field_value(obj, f) for f in fields + m2m_fields)
+
+
+def _fields():
+    model = IndividualObjects
+    fields = [f for f in model._meta.concrete_fields if f.name not in IGNORED]
+    return fields, list(model._meta.many_to_many)
+
+
+def _all_records(fields, m2m_fields):
+    fk_names = [f.name for f in fields if f.many_to_one or f.one_to_one]
+    return (IndividualObjects.objects.order_by('pk')
+            .select_related(*fk_names)
+            .prefetch_related(*[f.name for f in m2m_fields]))
 
 
 def find_duplicates():
     """[(kept record, [copies])] for every group of identical records."""
-    model = IndividualObjects
-    fields = [f for f in model._meta.concrete_fields if f.name not in IGNORED]
-    m2m_fields = list(model._meta.many_to_many)
-
+    fields, m2m_fields = _fields()
     groups = defaultdict(list)
-    queryset = (model.objects.order_by('pk')
-                .select_related('site', 'accession_number')
-                .prefetch_related(*[f.name for f in m2m_fields]))
-    for obj in queryset:
+    for obj in _all_records(fields, m2m_fields):
         groups[record_key(obj, fields, m2m_fields)].append(obj)
     return [(objs[0], objs[1:]) for objs in groups.values() if len(objs) > 1]
+
+
+def explain(limit):
+    """Records that share a site and accession number but are not exact
+    duplicates: print which fields differ, and how often each field does."""
+    fields, m2m_fields = _fields()
+    groups = defaultdict(list)
+    for obj in _all_records(fields, m2m_fields):
+        accession = str(obj.accession_number).strip() if obj.accession_number else None
+        groups[(obj.site_id, accession)].append(obj)
+
+    differing = defaultdict(int)
+    shown = 0
+    near = 0
+    for objs in groups.values():
+        if len(objs) < 2:
+            continue
+        diffs = [f for f in fields + m2m_fields
+                 if len({repr(field_value(o, f)) for o in objs}) > 1]
+        if not diffs:
+            continue
+        near += 1
+        for f in diffs:
+            differing[f.name] += 1
+        if shown < limit:
+            shown += 1
+            print(f'\n{describe(objs[0])}  and {len(objs) - 1} more with the same site and accession number:')
+            for f in diffs:
+                print(f'   {f.name}:')
+                for o in objs:
+                    print(f'      #{o.pk}: {field_value(o, f)!r}')
+
+    print(f'\nSame site and accession number but not identical: {near} groups')
+    if differing:
+        print('Fields that differ (number of groups):')
+        for name, count in sorted(differing.items(), key=lambda x: -x[1]):
+            print(f'  {name}: {count}')
 
 
 def describe(obj):
@@ -69,7 +128,13 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Delete duplicate Individual Finds')
     parser.add_argument('--delete', action='store_true', help='Actually delete (default is preview only)')
     parser.add_argument('--verbose', action='store_true', help='List every group, not only the first 20')
+    parser.add_argument('--explain', action='store_true',
+                        help='Show what differs between finds with the same site and accession number')
     args = parser.parse_args()
+
+    if args.explain:
+        explain(limit=1000 if args.verbose else 10)
+        sys.exit(0)
 
     total = IndividualObjects.objects.count()
     duplicates = find_duplicates()
