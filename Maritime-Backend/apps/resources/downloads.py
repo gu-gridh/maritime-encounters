@@ -52,11 +52,13 @@ VALUE_TABLES = {
 def filtered_querysets(resource_type=None, bbox=None, min_year=None, max_year=None):
     """Model name -> queryset of the records to download.
 
-    One resource type, or all of them; within the bounding box
+    The resource types given (one, or several comma-separated), or all of them
+    when none is known; within the bounding box
     ("min_x,min_y,max_x,max_y"); and within the years: a record's own start and
     end dates where it has them, else its period's.
     """
-    selected = [RESOURCE_MODELS[resource_type]] if resource_type in RESOURCE_MODELS else RESOURCE_MODELS.values()
+    wanted = [t.strip() for t in (resource_type or '').split(',') if t.strip() in RESOURCE_MODELS]
+    selected = [RESOURCE_MODELS[t] for t in dict.fromkeys(wanted)] or list(RESOURCE_MODELS.values())
     is_full_range = min_year == -2450 and max_year == 50
 
     querysets = {}

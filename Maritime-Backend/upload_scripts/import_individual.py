@@ -41,6 +41,12 @@ def import_individuals(data):
         else:
             point = None  # or some fallback
 
+        # Grid values (metres) with no EPSG code, or a failed conversion, are not
+        # degrees: storing them would put the site off the map.
+        if point is not None and (abs(point.y) > 90 or abs(point.x) > 180):
+            print(f"Row {index}: coordinates ({lat}, {lng}) are not degrees; add an EPSG_Code. Site saved without a point.")
+            point = None
+
         # Ask about County field
         # Administrative division assignments
         adm4 = adm3 = adm2 = adm1 = country = province = parish = None
@@ -196,7 +202,7 @@ def import_individuals(data):
             variant_original=row.Variant,
             count=1 if 'Count' not in row_names else row.Count,  # Update this if count info is in the data
             context=context,
-            orig_coords=f"{row.Lat}, {row.Lng}" if point else None,
+            orig_coords=f"{row.Lat}, {row.Lng}" if pd.notna(lat) and pd.notna(lng) else None,
             start_date=row.Start_date,
             end_date=row.End_date,
             dating_original=row.Period,
