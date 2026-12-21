@@ -1,32 +1,31 @@
 '''
-Import the Iberlid lead isotope dataset (Spain ore iberlid_WIP_AG_180926.xlsx).
+Import the Iberlid lead isotope dataset from ONE cleaned spreadsheet.
 
-1. Names are cleaned first:
-   - iberlid_name_fixes.csv maps spellings the next step cannot catch (e.g. "Banios" -> "Baños").
-   - Spellings that differ only in accents, capitals, spaces or hyphens ("Cardena" / "Cardeña")
-     are merged, keeping the most complete spelling (with accents, normal capitals).
-   - iberlid_coordinate_fixes.csv replaces coordinates known to be wrong: a row applies to the
-     rows of that SiteName (and Outcrop, if given) at the sheet's coordinates. Rows still
-     without new coordinates are reported, and so are coordinates the sheet gives to
-     SHARED_POINT_NAMES or more different SiteNames (placeholders, e.g. a town or a district).
-     A site made at a wrong coordinate by an earlier run is moved once its fix is filled in.
-2. Rows are grouped into locations: one site per distinct coordinate of a SiteName. When a
-   SiteName has several locations, each is named after its Outcrop, with the SiteName after
-   it, e.g. "Bunyola (Baleares)"; a location with several outcrops keeps the SiteName.
-3. Each location is matched to a site in the database: first one with the same name at the
-   same place (a previous run), then a site with the same SiteName within MATCH_RADIUS_KM
-   (e.g. the mining sites imported from the mining table). Without a match the location is
-   skipped, unless --create-missing is given: then a site tagged "Mining site" is created.
-   Rows without coordinates join a site of the same SiteName, if there is one.
-4. Every measurement becomes its own MetalAnalysis with its lead isotope ratios. A sample
-   number used for several different measurements at one site gets the outcrop (or a
-   number) added, so none overwrites another; identical repeated rows are imported once.
+Step 1, once, on your own machine: make the cleaned file from the original sheet
+    python import_iberlid.py --clean "Spain ore iberlid_WIP_AG_180926.xlsx" --out iberlid_clean.xlsx
+  - Spellings are fixed (NAME_FIXES below) and merged when they differ only in accents,
+    capitals, spaces or hyphens ("Cardena" / "Cardeña"); all-capital outcrops are tidied.
+  - Column `site` gets the name of the site each row goes to: the SiteName, or, when a SiteName
+    has several locations, the location's Outcrop with the SiteName after it ("Bunyola (Baleares)").
+  - Column `check` says what someone should look at: changed names, coordinates the sheet gives to
+    SHARED_POINT_NAMES or more sites (placeholders), coordinates far from a mine of the same name
+    in the database, repeated sample numbers.
+  - `sheet_latitude` / `sheet_longitude` keep the original coordinates: do not edit them.
 
-Safe to re-run: it finds its own earlier sites and analyses again.
-Undo a run with delete_iberlid_import.py.
+Step 2: edit the cleaned file only. Put real coordinates in latitude/longitude, change `site`,
+SiteName or Outcrop if needed, and clear a `check` cell once it is handled.
 
-Usage:
-    python import_iberlid.py --files "../../resources/Spain ore iberlid_WIP_AG_180926.xlsx" [--dry-run] [--create-missing]
+Step 3, on the server: import it (the file is all the server needs)
+    python import_iberlid.py --files iberlid_clean.xlsx [--dry-run] [--create-missing]
+  - Each `site` is matched to a site in the database: the one an earlier run made (same name, same
+    place; moved if its coordinate was corrected in the file since), else a site with the same
+    SiteName or Outcrop within MATCH_RADIUS_KM, e.g. from the mining sites table. Without a match the
+    rows are skipped, unless --create-missing: then a site tagged "Mining site" is created.
+  - Every measurement becomes its own MetalAnalysis. A sample number used for several different
+    measurements at one site gets the outcrop (or a number) added, so none overwrites another;
+    identical repeated rows are imported once.
+
+Safe to re-run after every edit of the file. Undo a run with delete_iberlid_import.py.
 '''
 
 import os
@@ -53,9 +52,20 @@ django.setup()
 from apps.resources.models import Site, SiteType, MetalAnalysis, MetalIsotop, LeadIsotope, NewSamples, Element
 from import_metal_isotops import to_float, get_adm_from_point
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-NAME_FIXES = os.path.join(HERE, 'iberlid_name_fixes.csv')
-COORDINATE_FIXES = os.path.join(HERE, 'iberlid_coordinate_fixes.csv')
+# Spellings the automatic merging cannot catch: sheet name -> (name to use, note for `check`, or None)
+NAME_FIXES = {
+    'Banios de la Encina': ('Baños de la Encina', None),
+    'Valvede del Camino': ('Valverde del Camino', None),
+    'Puebla de Guzman': ('Puebla de Guzmán', None),
+    'La Puebla de Guzman': ('Puebla de Guzmán', "SiteName was 'La Puebla de Guzman': same town as Puebla de Guzmán?"),
+    'Puebla Reina': ('Puebla de la Reina', "SiteName was 'Puebla Reina': Puebla de la Reina (Badajoz)?"),
+    'Maria-Luisa (échantillon 2)': ('Maria Luisa', "SiteName was 'Maria-Luisa (échantillon 2)'"),
+    'Rio Tinto, San Dionisio orebody (open pit) (2)': (
+        'Rio Tinto', "SiteName was 'Rio Tinto, San Dionisio orebody (open pit) (2)'"),
+}
+
+# Columns the cleaned file adds to the sheet's own
+CLEAN_COLUMNS = ['site', 'check', 'sheet_latitude', 'sheet_longitude']
 
 MINING_SITE_TYPE = 'Mining site'
 
@@ -113,77 +123,163 @@ def tidy_outcrop(name):
     return ' '.join([words[0]] + [w.lower() if w in small else w for w in words[1:]])
 
 
-def read_fixes():
-    names = {}
-    if os.path.exists(NAME_FIXES):
-        for row in pd.read_csv(NAME_FIXES, dtype=str).fillna('').itertuples():
-            if row.spreadsheet_name.strip() and row.use_name.strip():
-                names[row.spreadsheet_name.strip()] = row.use_name.strip()
-    coordinates = {}
-    if os.path.exists(COORDINATE_FIXES):
-        for row in pd.read_csv(COORDINATE_FIXES, dtype=str).fillna('').itertuples():
-            sheet = make_point(row.sheet_latitude, row.sheet_longitude)
-            key = (name_key(row.site_name), name_key(row.outcrop) or '*', place_of(sheet))
-            coordinates[key] = make_point(row.latitude, row.longitude)
-    return names, coordinates
-
-
 def place_of(point):
     return (round(point.y, 4), round(point.x, 4)) if point else None
 
 
-def prepare(df):
-    """Adds columns: site_name (cleaned SiteName), outcrop, point, place and location (the site's name)."""
-    name_fixes, coordinate_fixes = read_fixes()
-    df = df.copy()
-    df['site_name'] = df['SiteName'].map(clean).map(lambda n: name_fixes.get(n, n) if n else n)
-    df['outcrop'] = df['Outcrop'].map(clean).map(lambda o: tidy_outcrop(name_fixes.get(o, o)) if o else o)
+def km(a, b):
+    """Distance in km between two points in degrees (good enough to compare with a few km)."""
+    import math
+    dy = (a.y - b.y) * 111.2
+    dx = (a.x - b.x) * 111.2 * math.cos(math.radians((a.y + b.y) / 2))
+    return math.hypot(dx, dy)
 
-    # One spelling per name
+
+def build_clean(raw):
+    """The cleaned sheet: names fixed, a `site` per row and `check` notes."""
+    df = raw.copy()
+    notes = defaultdict(list)
+
+    def note(index, text):
+        if text not in notes[index]:
+            notes[index].append(text)
+
+    # Names
+    site_names = []
+    for index, name in df['SiteName'].map(clean).items():
+        if name in NAME_FIXES:
+            name, why = NAME_FIXES[name]
+            if why:
+                note(index, why)
+        site_names.append(name)
+    df['SiteName'] = site_names
+    df['Outcrop'] = df['Outcrop'].map(clean).map(lambda o: tidy_outcrop(NAME_FIXES.get(o, (o,))[0]) if o else o)
+
     spellings = defaultdict(Counter)
-    for name in df['site_name'].dropna():
+    for name in df['SiteName'].dropna():
         spellings[name_key(name)][name] += 1
     canonical = {key: preferred_spelling(variants) for key, variants in spellings.items()}
-    merged = {n: canonical[key] for key, v in spellings.items() for n in v if n != canonical[key]}
-    df['site_name'] = df['site_name'].map(lambda n: canonical[name_key(n)] if n else n)
+    df['SiteName'] = df['SiteName'].map(lambda n: canonical[name_key(n)] if n else n)
 
-    # Coordinates, with the known fixes
-    df['sheet_point'] = [make_point(r.latitude, r.longitude) for r in df.itertuples()]
-    points, still_wrong = [], set()
-    for row in df.itertuples():
-        point, sheet_place = row.sheet_point, place_of(row.sheet_point)
-        name = name_key(row.site_name or '')
-        for key in [(name, name_key(row.outcrop or ''), sheet_place), (name, '*', sheet_place)]:
-            if key in coordinate_fixes:
-                if coordinate_fixes[key] is not None:
-                    point = coordinate_fixes[key]
-                else:
-                    still_wrong.add(f"{row.site_name} / {row.outcrop} at {sheet_place}")
-                break
-        points.append(point)
-    df['point'] = points
-    df['place'] = [place_of(p) for p in points]
+    # Coordinates
+    df['sheet_latitude'], df['sheet_longitude'] = df['latitude'], df['longitude']
+    points = [make_point(r.latitude, r.longitude) for r in df.itertuples()]
+    df['latitude'] = [p.y if p else None for p in points]
+    df['longitude'] = [p.x if p else None for p in points]
+    places = pd.Series([place_of(p) for p in points], index=df.index)
+    for index in df.index[places.isna()]:
+        note(index, 'no usable coordinates: add latitude/longitude or it is only imported if the site exists')
 
-    # Coordinates still shared by many different sites: placeholders not yet in the fixes file
-    names_at = df[df.place.notna()].groupby('place')['site_name'].agg(lambda s: sorted(set(s.dropna())))
+    names_at = df.SiteName.groupby(places).agg(lambda s: sorted(set(s.dropna())))
     for place, names in names_at.items():
         if len(names) >= SHARED_POINT_NAMES:
-            still_wrong.update(f"{n} at {place} (shared by {len(names)} sites)" for n in names
-                               if not any(w.startswith(f"{n} /") and w.endswith(f"at {place}") for w in still_wrong))
+            for index in df.index[(places == place).values]:
+                others = [n for n in names if n != df.at[index, 'SiteName']]
+                note(index, f"coordinate placeholder: the sheet gives it to {len(names)} sites "
+                            f"({', '.join(others)}): put the real one in latitude/longitude")
 
-    # A name for each location: its outcrop when the SiteName has several locations
-    located = df[df.place.notna()]
-    place_count = located.groupby('site_name')['place'].nunique()
-    outcrops_at = located.groupby(['site_name', 'place'])['outcrop'].agg(lambda s: {o for o in s.dropna()})
+    # A site name per location: its outcrop when the SiteName has several locations
+    located = df[places.notna()].assign(place=places)
+    place_count = located.groupby('SiteName')['place'].nunique()
+    outcrops_at = located.groupby(['SiteName', 'place'])['Outcrop'].agg(lambda s: {o for o in s.dropna()})
 
-    def location_name(row):
-        if row.place is None or place_count.get(row.site_name, 1) == 1:
-            return row.site_name
-        outcrops = {o for o in outcrops_at[(row.site_name, row.place)] if name_key(o) != name_key(row.site_name)}
-        return f"{outcrops.pop()} ({row.site_name})" if len(outcrops) == 1 else row.site_name
+    def site_of(index):
+        name, place = df.at[index, 'SiteName'], places[index]
+        if not name:
+            return None
+        if place is None or place_count.get(name, 1) == 1:
+            return name
+        outcrops = {o for o in outcrops_at[(name, place)] if name_key(o) != name_key(name)}
+        return f"{outcrops.pop()} ({name})" if len(outcrops) == 1 else name
 
-    df['location'] = [location_name(r) if r.site_name else None for r in df.itertuples()]
-    return df, merged, sorted(still_wrong)
+    df['site'] = [site_of(i) for i in df.index]
+
+    # Mines of the same name already in the database, but far away: one of the coordinates is wrong.
+    # Sites a previous import made from this sheet (same name, on one of its coordinates) do not count.
+    own = defaultdict(list)
+    for index, point in zip(df.index, points):
+        if point is not None:
+            own[name_key(df.at[index, 'site'])].append(point)
+    for index, point in zip(df.index, points):
+        if point is None:
+            continue
+        names = {df.at[index, 'site'], df.at[index, 'Outcrop']} - {None}
+        for mine in Site.objects.filter(site_type__text=MINING_SITE_TYPE, coordinates__isnull=False,
+                                        name__in=list(names)):
+            if any(km(p, mine.coordinates) < SAME_PLACE_KM for p in own[name_key(mine.name)]):
+                continue
+            distance = km(point, mine.coordinates)
+            if distance > MATCH_RADIUS_KM:
+                note(index, f"the mining sites table has '{mine.name}' at {mine.coordinates.y:.4f}, "
+                            f"{mine.coordinates.x:.4f}, {distance:.0f} km away: which is right?")
+
+    # Sample numbers used for different measurements of one site
+    for site, group in df.groupby('site'):
+        labels = sample_labels(list(group.iterrows()))
+        first = {}
+        for index in group.index:
+            label = labels[index]
+            sample = clean(df.at[index, 'Sample']) or 'unnumbered'
+            if label in first:
+                note(index, f"identical to row {first[label] + 2}: imported once")
+            else:
+                first[label] = index
+                if label != sample:
+                    note(index, f"no sample number: imported as '{label}'" if sample == 'unnumbered' else
+                                f"sample number {sample} is used for different measurements: imported as '{label}'")
+
+    df['check'] = ['; '.join(notes[i]) or None for i in df.index]
+    return df[CLEAN_COLUMNS[:2] + [c for c in df.columns if c not in CLEAN_COLUMNS[:2]]]
+
+
+def write_clean(df, path):
+    """The cleaned sheet, rows to check in yellow, plus a sheet explaining the columns."""
+    from openpyxl.styles import PatternFill, Font
+    from openpyxl.utils import get_column_letter
+    with pd.ExcelWriter(path, engine='openpyxl') as writer:
+        df.to_excel(writer, sheet_name='data', index=False)
+        pd.DataFrame({'column': ['site', 'check', 'latitude / longitude', 'sheet_latitude / sheet_longitude',
+                                 'SiteName / Outcrop', 'all other columns'],
+                      'meaning': ['The site the row is imported to. Rows with the same site and coordinate '
+                                  'become one site.',
+                                  'What someone should look at. Clear it when handled.',
+                                  'The coordinate used. Edit it to correct a location.',
+                                  'The coordinate in the original sheet. Do not edit: the import uses it to '
+                                  'find and move a site made at the old coordinate.',
+                                  'Names with spellings fixed. Also used to find mines of the same name.',
+                                  'As in the original sheet.']}).to_excel(writer, sheet_name='README', index=False)
+        sheet = writer.sheets['data']
+        yellow = PatternFill('solid', start_color='FFF2CC')
+        for cell in sheet[1]:
+            cell.font = Font(bold=True)
+        check_col = df.columns.get_loc('check') + 1
+        for row in range(2, len(df) + 2):
+            if sheet.cell(row, check_col).value:
+                for col in range(1, len(df.columns) + 1):
+                    sheet.cell(row, col).fill = yellow
+        sheet.freeze_panes = 'C2'
+        sheet.auto_filter.ref = sheet.dimensions
+        sheet.column_dimensions['A'].width = 34
+        sheet.column_dimensions['B'].width = 80
+        for col in range(3, len(df.columns) + 1):
+            sheet.column_dimensions[get_column_letter(col)].width = 14
+        writer.sheets['README'].column_dimensions['A'].width = 34
+        writer.sheets['README'].column_dimensions['B'].width = 100
+
+
+def read_clean(df):
+    """The cleaned sheet with working columns: site_name, outcrop, point, sheet_point, place, location."""
+    missing = [c for c in CLEAN_COLUMNS if c not in df.columns]
+    if missing:
+        sys.exit(f"Not a cleaned file (no {', '.join(missing)} column). Make one first with --clean.")
+    df = df.copy()
+    df['site_name'] = df['SiteName'].map(clean)
+    df['outcrop'] = df['Outcrop'].map(clean)
+    df['point'] = [make_point(r.latitude, r.longitude) for r in df.itertuples()]
+    df['sheet_point'] = [make_point(r.sheet_latitude, r.sheet_longitude) for r in df.itertuples()]
+    df['place'] = [place_of(p) for p in df.point]
+    df['location'] = [clean(r.site) or r.site_name for r in df.itertuples()]
+    return df
 
 
 def mining_first(queryset):
@@ -268,7 +364,7 @@ def sample_labels(rows):
 
 
 def import_iberlid(df, dry_run=False, create_missing=False):
-    df, merged, still_wrong = prepare(df)
+    df = read_clean(df)
     stats = Counter()
     skipped, created_sites = set(), set()
 
@@ -367,29 +463,34 @@ def import_iberlid(df, dry_run=False, create_missing=False):
 
     stats['sites_matched_or_created'] = len(sites)
     stats['sites_created'] = len(created_sites)
-    print("\nSpellings merged:")
-    for old, new in sorted(merged.items()):
-        print(f"  {old!r} -> {new!r}")
-    renamed = sorted({r.location for r in df.itertuples() if r.location and r.location != r.site_name})
-    print(f"\nLocations named after their outcrop ({len(renamed)}): {renamed}")
-    if still_wrong:
-        print(f"\nCoordinates still to fix in {os.path.basename(COORDINATE_FIXES)} ({len(still_wrong)}):")
-        for line in still_wrong:
-            print(f"  {line}")
+    to_check = df['check'].map(clean).notna().sum()
+    if to_check:
+        print(f"\nRows with a `check` note still in the file: {to_check}")
     print(f"\nSites not found in the database ({len(skipped)}): {sorted(skipped)}")
     print(f"\nDone{' (dry run, nothing written)' if dry_run else ''}: {dict(stats)}")
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='Import Iberlid lead isotope data from xlsx')
-    parser.add_argument('--files', nargs='+', required=True, help='Path(s) to xlsx file(s)')
+    parser = argparse.ArgumentParser(description='Import Iberlid lead isotope data from the cleaned xlsx')
+    parser.add_argument('--files', nargs='+', help='Cleaned xlsx file(s) to import')
+    parser.add_argument('--clean', help='Original Iberlid xlsx: write the cleaned file (see --out) and stop')
+    parser.add_argument('--out', default='iberlid_clean.xlsx', help='Where --clean writes the cleaned file')
     parser.add_argument('--sheet', default=0, help='Sheet name or index (default: first sheet)')
     parser.add_argument('--dry-run', action='store_true', help='Only report what would be imported, write nothing')
     parser.add_argument('--create-missing', action='store_true',
                         help='Create a "Mining site" for locations not in the database (needs valid coordinates)')
     args = parser.parse_args()
 
-    for file in args.files:
-        print(f"Importing {os.path.basename(file)}")
-        df = pd.read_excel(file, sheet_name=args.sheet).dropna(how='all').reset_index(drop=True)
-        import_iberlid(df, dry_run=args.dry_run, create_missing=args.create_missing)
+    if args.clean:
+        raw = pd.read_excel(args.clean, sheet_name=args.sheet).dropna(how='all').reset_index(drop=True)
+        clean_df = build_clean(raw)
+        write_clean(clean_df, args.out)
+        print(f"Wrote {args.out}: {len(clean_df)} rows, {clean_df['check'].notna().sum()} to check, "
+              f"{clean_df['site'].nunique()} sites")
+    elif args.files:
+        for file in args.files:
+            print(f"Importing {os.path.basename(file)}")
+            df = pd.read_excel(file, sheet_name=args.sheet).dropna(how='all').reset_index(drop=True)
+            import_iberlid(df, dry_run=args.dry_run, create_missing=args.create_missing)
+    else:
+        parser.error('give --clean ORIGINAL.xlsx or --files CLEANED.xlsx')
