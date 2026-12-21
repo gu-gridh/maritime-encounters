@@ -13,6 +13,7 @@ from django_filters.rest_framework import FilterSet, NumberFilter
 from maritime.abstract.views import DynamicDepthViewSet, GeoViewSet, GeoJsonPagePagination
 from .site_data_types import DATA_TYPE_NAMES
 from . import downloads
+from .isotope_matching import isotope_matches
 from maritime.abstract.models import get_fields, DEFAULT_FIELDS, DEFAULT_EXCLUDE
 
 from rest_framework.response import Response
@@ -298,6 +299,30 @@ class SiteTypeCountsView(APIView):
             .values('id', 'text', 'count')
         )
         return Response([{**t, 'is_data_type': t['text'] in DATA_TYPE_NAMES} for t in types])
+
+
+class IsotopeMatchesView(APIView):
+    """Lead isotope samples of artefacts and ores, and for each site with metal analyses
+    the mining sites whose ore is most similar (see isotope_matching.py).
+
+    Query parameters:
+      max_distance    a match within this many analytical errors counts as close (default 3)
+      relative_error  analytical error as a fraction of each ratio (default 0.001)
+    """
+    authentication_classes = [SessionAuthentication, TokenAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        try:
+            max_distance = float(request.query_params.get('max_distance', 3))
+            relative_error = float(request.query_params.get('relative_error', 0.001))
+        except ValueError:
+            return Response({'error': 'max_distance and relative_error must be numbers'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if max_distance <= 0 or relative_error <= 0:
+            return Response({'error': 'max_distance and relative_error must be positive'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        return Response(isotope_matches(max_distance, relative_error))
 
 
 class SiteGeoViewSet(GeoViewSet):

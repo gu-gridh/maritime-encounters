@@ -36,6 +36,7 @@ urlpatterns = [
     path('auth-bridge/', views.auth_bridge_view, name='auth-bridge'),
     path('csrf-token/', views.csrf_token_view, name='csrf-token'),
     path(f'{endpoint}/site_types/', views.SiteTypeCountsView.as_view(), name='site-type-counts'),
+    path(f'{endpoint}/isotope_matches/', views.IsotopeMatchesView.as_view(), name='isotope-matches'),
     path('', include(router.urls)),
 
     # Automatically generated views
