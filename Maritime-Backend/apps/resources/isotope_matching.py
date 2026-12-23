@@ -13,7 +13,8 @@ For every artefact site the `top` closest mines are returned, nearest first; the
 draws lines to them only for the selected site, and the biplot shows the samples.
 
 Lead isotopes of different ore fields overlap, so a match means "consistent with",
-not "comes from".
+not "comes from". Each site therefore also gets the ore regions (provinces) it is
+consistent with: those with an ore sample within `max_distance` of one of its samples.
 """
 
 from collections import defaultdict
@@ -62,7 +63,15 @@ def _regions(samples):
     for row in rows:
         levels = ('ADM2__name', 'ADM1__name', 'ADM0__name') if mine[row['id']] else ('ADM0__name',)
         name = next((row[level] for level in levels if row[level]), None)
-        regions[row['id']] = name.strip() if name else 'Unknown'
+        regions[row['id']] = name.strip() if name else None
+    # Points just off the coast or on a border fall outside every boundary: take the
+    # region of the nearest site of the same kind that has one, if it is near.
+    coords = {v['site'].id: v['site'].coordinates for v in samples.values()}
+    for site_id in [k for k, v in regions.items() if v is None]:
+        candidates = [(coords[k].distance(coords[site_id]), v) for k, v in regions.items()
+                      if v and mine[k] == mine[site_id]]
+        nearest = min(candidates, default=(None, None))
+        regions[site_id] = nearest[1] if nearest[0] is not None and nearest[0] < 0.5 else 'Unknown'
     return regions
 
 
@@ -92,6 +101,9 @@ def isotope_matches(max_distance=3.0, relative_error=0.001, top=3):
         'ores': sample_list(ores),
         'artefacts': sample_list(artefacts),
         'matches': {},
+        'consistent': {},      # site id -> [{region, samples_within, distance, mine_id (its closest mine)}]
+        'nearest_region': {},  # site id -> the closest region when no region is consistent, else None
+        'close_mines': {},     # site id -> ids of mines with an ore sample within max_distance
         'meta': {'max_distance': max_distance, 'relative_error': relative_error,
                  'artefact_samples': len(artefacts), 'ore_samples': len(ores),
                  'excluded_samples': excluded},
@@ -115,9 +127,24 @@ def isotope_matches(max_distance=3.0, relative_error=0.001, top=3):
     site_rows = defaultdict(list)
     for i, (_, v) in enumerate(artefacts):
         site_rows[v['site'].id].append(i)
+    region_columns = defaultdict(list)
+    for m, mine_id in enumerate(mine_ids):
+        region_columns[regions[mine_id]].append(m)
+
     for site_id, rows in site_rows.items():
         block = per_mine[rows]  # this site's samples x mines
         site_to_mine = block.min(axis=0)
+        # Ore regions with an ore sample close to one of the site's samples
+        by_region = []
+        for region, columns in region_columns.items():
+            nearest = block[:, columns].min(axis=1)  # per sample: closest ore of the region
+            closest_mine = mine_ids[columns[int(np.argmin(site_to_mine[columns]))]]
+            by_region.append({'region': region, 'samples_within': int((nearest <= max_distance).sum()),
+                              'distance': round(float(nearest.min()), 2), 'mine_id': closest_mine})
+        by_region.sort(key=lambda r: (-r['samples_within'], r['distance']))
+        result['consistent'][site_id] = [r for r in by_region if r['samples_within']]
+        result['nearest_region'][site_id] = by_region[0] if by_region[0]['samples_within'] == 0 else None
+        result['close_mines'][site_id] = [mine_ids[m] for m in np.flatnonzero(site_to_mine <= max_distance)]
         result['matches'][site_id] = [
             {
                 'mine_id': mine_ids[m],
